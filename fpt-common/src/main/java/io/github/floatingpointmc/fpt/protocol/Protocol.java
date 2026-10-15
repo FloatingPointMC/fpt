@@ -158,6 +158,10 @@ public final class Protocol {
         if (codec != null) {
             return (MessageCodec<T>) codec;
         }
+        if (messageType.isEnum()) {
+            Class<? extends Enum<?>> enumType = (Class<? extends Enum<?>>) messageType;
+            return (MessageCodec<T>) Codec.enumCodec(enumType);
+        }
         throw new IllegalArgumentException("No codec for message type: " + messageType.getName());
     }
 

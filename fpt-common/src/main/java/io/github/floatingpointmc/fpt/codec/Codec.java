@@ -268,6 +268,10 @@ public abstract class Codec<T> {
         return BYTE_ARRAY;
     }
 
+    public static <E extends Enum<E>> Codec<E> enumCodec(Class<? extends Enum<?>> type) {
+        return new EnumCodec<>(type);
+    }
+
     public static @NotNull Class<?> box(@NotNull Class<?> type) {
         if (type == boolean.class) return Boolean.class;
         if (type == byte.class) return Byte.class;

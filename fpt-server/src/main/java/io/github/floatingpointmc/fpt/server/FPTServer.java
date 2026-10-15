@@ -24,7 +24,7 @@ public final class FPTServer {
     @Unmodifiable
     private final boolean ownedEventGroup;
 
-    void stop() {
+    public void stop() {
         serverChannel.close().awaitUninterruptibly();
         if (ownedEventGroup) {
             eventGroup.close();
