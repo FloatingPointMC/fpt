@@ -17,7 +17,7 @@ FPT separates **protocol definition** from **transport implementation**. You def
 - `Connection` interface for sending messages
 - `ClientConnection` (server side) and `ServerConnection` (client side)
 - Configurable `EventGroup` (Netty EventLoopGroup wrapper)
-- Netty-based transport (NIO)
+- Independent TCP and binary WebSocket providers, including TLS and WSS
 - Java 8 compatible
 
 ## Tech Stack
@@ -31,37 +31,28 @@ FPT separates **protocol definition** from **transport implementation**. You def
 ## Modules
 
 ```text
-fpt/
-├── fpt-common/            Protocol, Message, Codec, Fingerprint, MessageRegistry
-├── fpt-transport-netty/   Netty transport, EventGroup, Connection
-├── fpt-client/            FPTClientFactory, FPTClient, ClientHandler, ServerConnection
-└── fpt-server/            FPTServerFactory, FPTServer, ServerHandler, ClientConnection
+Before: client/server -> transport-netty -> common
+Now (arrows point to dependencies, fpt- prefix omitted):
+
+client / server ------------------> transport-api -> protocol
+transport-netty-tcp --------\             ^             ^
+                             transport-netty            |
+transport-netty-websocket --/                           |
+common -------------------------------------------------+
 ```
 
 | Module                | Depends on                         | Purpose                        |
 |-----------------------|------------------------------------|--------------------------------|
-| `fpt-common`          | —                                  | Core protocol and codec definitions |
-| `fpt-transport-netty` | `fpt-common`                       | Netty-based transport, Connection, EventGroup |
-| `fpt-client`          | `fpt-common`, `fpt-transport-netty`| Client API, ClientHandler, ServerConnection |
-| `fpt-server`          | `fpt-common`, `fpt-transport-netty`| Server API, ServerHandler, ClientConnection |
+| `fpt-protocol` | JDK only at runtime | Protocol, Codec, MessageRegistry, Fingerprint and handshake |
+| `fpt-common` | `fpt-protocol` | Compatibility artifact re-exporting the original packages |
+| `fpt-transport-api` | `fpt-protocol` | Provider, binding, connection and event contracts |
+| `fpt-transport-netty` | `fpt-transport-api`, Netty handler | NIO, EventGroup, TLS, shared FPT session |
+| `fpt-transport-netty-tcp` | `fpt-transport-netty` | TCP stream framing |
+| `fpt-transport-netty-websocket` | `fpt-transport-netty`, Netty HTTP | Upgrade, control frames and binary messages |
+| `fpt-client` | `fpt-transport-api` | Client factory, runtime and handlers |
+| `fpt-server` | `fpt-transport-api` | Server factory, runtime and handlers |
 
-Architecture overview:
-
-```text
-                Protocol
-                   │
-        ┌──────────┴──────────┐
-        │                     │
-     Client                 Server
-        │                     │
-        └──────────┬──────────┘
-                   │
-               Transport
-                   │
-                 Netty
-```
-
-Protocol does not depend on Netty.
+See [Installation](#installation) for dependencies and [TransportExample.java](examples/TransportExample.java) for a complete Java 8 program. Run `./gradlew transportExample` to exchange a message over both providers.
 
 ## Quick Start
 
@@ -327,6 +318,9 @@ public interface Connection {
     boolean isActive();
     void send(Message message) throws IllegalStateException;
     void close();
+    CompletionStage<Void> sendAsync(Message message);
+    CompletionStage<Void> closeAsync();
+    void closeAndWait();
     SocketAddress getRemoteAddress();
     SocketAddress getLocalAddress();
 }
@@ -583,7 +577,7 @@ Fingerprints are used during handshake to verify that both sides use the same pr
 When a client connects, FPT performs a protocol handshake before any application messages are exchanged:
 
 ```text
-TCP connection established
+TCP ready (optional TLS); for WS/WSS also complete HTTP Upgrade
         ↓
 Client sends HandshakeMessage
   (identifier, version, fingerprint)
@@ -598,55 +592,39 @@ Server verifies against its own protocol
 
 If the identifier, version, or fingerprint do not match, the connection is rejected. Normal message exchange starts only after the handshake succeeds.
 
-The handshake timeout on the client side is 10 seconds.
+The default timeout is 10 seconds. Both providers accept `timeoutMillis(int)`. The session deadline includes TLS, HTTP Upgrade if applicable, and the FPT handshake. Only verified peers appear in `getConnections()` and receive active/inactive callbacks.
 
 ### Transport
 
-```text
-FPT API (Protocol, FPTClientFactory, FPTServerFactory)
-              ↓
-     Transport abstraction
-     (EventGroup, Connection)
-              ↓
-     Netty implementation
-     (fpt-transport-netty)
+Pass a provider to both factories. With no explicit provider, FPT looks for `tcp` via `ServiceLoader`. For a WebSocket-only deployment, pass `new WebSocketTransport()` explicitly (default path `/fpt`).
+
+```java
+TransportProvider provider = new WebSocketTransport("/chat"); // or new TcpTransport()
+FPTServer server = FPTServerFactory.create("localhost", 0, protocol).transport(provider).run();
+FPTClient client = FPTClientFactory.create("localhost", server.getPort(), protocol).transport(provider).connect();
 ```
 
-The architecture separates factory configuration from runtime state:
+TCP decodes a stream of ZigZag VarInt length-prefixed packets. Each WebSocket binary message contains exactly one such packet, including its length. Fragmentation is supported. Ping, Pong and Close are handled below FPT. Text is rejected. Both transports use the same handshake, registry and message codecs. `sendAsync` reports write completion, not peer acknowledgement. Do not block the event loop waiting for futures.
 
-```text
-FPTServerFactory (configuration)
-        │
-        │ run()
-        ▼
-NettyServerTransport
-        │
-        │ start()
-        ▼
-FPTServer (runtime)
-    serverChannel, port, connections
+#### TLS and WSS
+
+Use a separate Netty `SslContext` for each side. The client checks the server name; use a certificate valid for the host passed to `create`. Omit `trustManager` to use default trust roots. Replace `new WebSocketTransport()` with `new TcpTransport()` for TCP with TLS.
+
+```java
+NettyProvider ws = new WebSocketTransport();
+TransportProvider serverTransport = ws.tls(SslContextBuilder.forServer(
+        new File("chain.pem"), new File("key.pem")).build());
+TransportProvider clientTransport = ws.tls(SslContextBuilder.forClient()
+        .trustManager(new File("ca.pem")).build());
 ```
 
-```text
-FPTClientFactory (configuration)
-        │
-        │ connect()
-        ▼
-NettyClientTransport
-        │
-        │ connect()
-        ▼
-FPTClient (runtime)
-    clientChannel, connection
-```
+Pass these to the corresponding `.transport(...)` calls. For a localhost certificate run `./gradlew transportExample -Pcert=chain.pem -Pkey=key.pem -Pca=ca.pem`.
 
-The default transport uses Netty with NIO. The pipeline per connection is:
+#### Custom providers
 
-```text
-FrameDecoder  →  HandshakeHandler  →  MessageDecoder / MessageEncoder  →  ChannelHandler
-```
+Depend on `fpt-transport-api` and implement `TransportProvider`. `client()` supplies a blocking `ClientTransport` that completes only after `listener.onActive(connection)` or throws on failure. `bind` returns a bound `ServerTransport` with the actual port; begin accepting only in `start`, using a fresh listener from the supplier for every connection. `stop` must close the binding and children, not caller-owned resources.
 
-Users normally do not need to interact directly with Netty's `Channel`, `Pipeline`, `ByteBuf`, or `EventLoop`. FPT manages these internally.
+Use `HandshakeCodec.fromProtocol`, `encode`, `decode` and `HandshakeMessage.matches` before activation. Dispatch decoded `MessageCoder` payloads in order via `onMessage`; deliver `onInactive` once for each activated peer. Implement `Connection` with local/remote addresses and nonblocking writes. Pass the provider instance directly or register its public no-argument implementation in `META-INF/services/io.github.floatingpointmc.fpt.transport.TransportProvider` and select it with `TransportProvider.named("my-name")`. For a Netty-based provider, see [TcpTransport](fpt-transport-netty-tcp/src/main/java/io/github/floatingpointmc/fpt/transport/netty/tcp/TcpTransport.java): its pipeline must signal channel activation only when ready and strip the packet length on inbound data.
 
 #### EventGroup
 
@@ -673,9 +651,11 @@ FPT is configured for publishing to Maven Central.
 Gradle:
 
 ```groovy
-implementation 'io.github.floatingpointmc:fpt-common:0.1.0'
 implementation 'io.github.floatingpointmc:fpt-client:0.1.0'
 implementation 'io.github.floatingpointmc:fpt-server:0.1.0'
+// Choose one or both:
+implementation 'io.github.floatingpointmc:fpt-transport-netty-tcp:0.1.0'
+implementation 'io.github.floatingpointmc:fpt-transport-netty-websocket:0.1.0'
 ```
 
 Maven:
@@ -683,7 +663,7 @@ Maven:
 ```xml
 <dependency>
     <groupId>io.github.floatingpointmc</groupId>
-    <artifactId>fpt-common</artifactId>
+    <artifactId>fpt-transport-netty-tcp</artifactId>
     <version>0.1.0</version>
 </dependency>
 <dependency>
@@ -698,7 +678,9 @@ Maven:
 </dependency>
 ```
 
-You typically need `fpt-common` and either `fpt-client` or `fpt-server` (both of which transitively include `fpt-transport-netty`).
+For WebSocket, replace the TCP Maven artifact with `fpt-transport-netty-websocket`. Use just `io.github.floatingpointmc:fpt-protocol:0.1.0` for standalone encoding. Until published, build locally and use `mavenLocal()`.
+
+Migration: keep the existing group and package names. Recompile against the new artifacts and add your provider explicitly; neither endpoint pulls Netty anymore. `fpt-common` remains a compatibility dependency. Existing `create(..., eventGroup)` source calls still work through `TransportResources`, but the method descriptor changed. Custom `Connection` implementations must implement the new asynchronous and blocking-close methods. Merge `META-INF/services` when shading jars for discovery.
 
 ## Building
 

@@ -10,6 +10,49 @@ plugins {
     id("java")
 }
 
+java.toolchain.languageVersion.set(JavaLanguageVersion.of(8))
+sourceSets.test { java.srcDir("examples") }
+tasks.register<JavaExec>("transportExample") {
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("TransportExample")
+    val files = listOf("cert", "key", "ca").mapNotNull { providers.gradleProperty(it).orNull }
+    require(files.isEmpty() || files.size == 3) { "Provide cert, key and ca together" }
+    args(files)
+}
+repositories { mavenCentral() }
+dependencies {
+    testImplementation(project(":fpt-client"))
+    testImplementation(project(":fpt-server"))
+    testImplementation(project(":fpt-transport-netty-tcp"))
+    testImplementation(project(":fpt-transport-netty-websocket"))
+    testCompileOnly("org.jetbrains:annotations:26.1.0")
+}
+
+allprojects {
+    apply(plugin = "java")
+    dependencies {
+        testImplementation("org.junit.jupiter:junit-jupiter-api:5.10.2")
+        testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine:5.10.2")
+        testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.10.2")
+    }
+    tasks.withType<Test>().configureEach {
+        useJUnitPlatform()
+        systemProperty("io.netty.eventLoopThreads", "2")
+    }
+    tasks.withType<JavaCompile>().configureEach { options.encoding = "UTF-8" }
+}
+
+val moduleDependencies = mapOf(
+    "fpt-common" to setOf("fpt-protocol"),
+    "fpt-protocol" to emptySet(),
+    "fpt-transport-api" to setOf("fpt-protocol"),
+    "fpt-client" to setOf("fpt-transport-api"),
+    "fpt-server" to setOf("fpt-transport-api"),
+    "fpt-transport-netty" to setOf("fpt-transport-api"),
+    "fpt-transport-netty-tcp" to setOf("fpt-transport-netty"),
+    "fpt-transport-netty-websocket" to setOf("fpt-transport-netty")
+)
+
 subprojects {
     apply {
         plugin("java-library")
@@ -18,7 +61,26 @@ subprojects {
     }
 
     group = "io.github.floatingpointmc"
-    version = "0.1.0"
+    version = "0.1.1"
+
+    val allowed = moduleDependencies.getValue(name)
+    val usesNetty = name.startsWith("fpt-transport-netty")
+    val checkDependencies = tasks.register("checkDependencies") {
+        val classpath = configurations.getByName("runtimeClasspath").incoming.resolutionResult.rootComponent
+        inputs.property("runtimeGraph", classpath.map { root ->
+            root.dependencies.filterIsInstance<ResolvedDependencyResult>().map { it.selected.id.displayName }
+        })
+        doLast {
+            for (dependency in classpath.get().dependencies.filterIsInstance<ResolvedDependencyResult>()) {
+                val id = dependency.selected.id
+                when (id) {
+                    is ProjectComponentIdentifier -> check(id.projectName in allowed) { "Unexpected dependency: $id" }
+                    is ModuleComponentIdentifier -> check(usesNetty || id.group != "io.netty") { "Unexpected Netty dependency: $id" }
+                }
+            }
+        }
+    }
+    tasks.named("check") { dependsOn(checkDependencies) }
 
     repositories {
         mavenCentral()
@@ -44,7 +106,11 @@ subprojects {
                             "fpt-common" -> "FloatingPointTransport-Common"
                             "fpt-client" -> "FloatingPointTransport-Client"
                             "fpt-server" -> "FloatingPointTransport-Server"
+                            "fpt-protocol" -> "FloatingPointTransport-Protocol"
+                            "fpt-transport-api" -> "FloatingPointTransport-API"
                             "fpt-transport-netty" -> "FloatingPointTransport-Netty"
+                            "fpt-transport-netty-tcp" -> "FloatingPointTransport-TCP"
+                            "fpt-transport-netty-websocket" -> "FloatingPointTransport-WebSocket"
                             else -> "FloatingPointTransport-${project.name}"
                         }
                     )
@@ -100,6 +166,7 @@ subprojects {
     }
 
     extensions.configure<SigningExtension> {
+        setRequired({ gradle.taskGraph.allTasks.any { it is PublishToMavenRepository } })
         useGpgCmd()
 
         sign(
@@ -109,7 +176,16 @@ subprojects {
         )
     }
 
-    val publishToCentralPortal = tasks.register("publishToCentralPortal") {
+    dependencies {
+        compileOnly("org.projectlombok:lombok:1.18.36")
+        annotationProcessor("org.projectlombok:lombok:1.18.36")
+        compileOnly("org.jetbrains:annotations:26.1.0")
+        testCompileOnly("org.jetbrains:annotations:26.1.0")
+    }
+}
+
+tasks.register("publishToCentralPortal") {
+        dependsOn(subprojects.map { it.tasks.named("publish") })
         group = "publishing"
         description =
             "Transfers the OSSRH staging repository to the Central Publisher Portal."
@@ -125,7 +201,7 @@ subprojects {
                     "Missing ossrhPassword in gradle.properties"
                 )
 
-            val namespace = project.group.toString()
+            val namespace = "io.github.floatingpointmc"
 
             val token = Base64.getEncoder().encodeToString(
                 "$username:$password".toByteArray(Charsets.UTF_8)
@@ -194,34 +270,3 @@ subprojects {
             }
         }
     }
-
-    tasks.named("publish") {
-        finalizedBy(publishToCentralPortal)
-    }
-
-    tasks.withType<JavaCompile> {
-        options.encoding = "UTF-8"
-    }
-
-    dependencies {
-        testImplementation("org.junit.jupiter:junit-jupiter-api:5.10.2")
-        testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine:5.10.2")
-        testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.10.2")
-
-        compileOnly("org.projectlombok:lombok:1.18.36")
-        annotationProcessor("org.projectlombok:lombok:1.18.36")
-
-        compileOnly("org.jetbrains:annotations:26.1.0")
-        annotationProcessor("org.jetbrains:annotations:26.1.0")
-
-        testCompileOnly("org.projectlombok:lombok:1.18.36")
-        testAnnotationProcessor("org.projectlombok:lombok:1.18.36")
-
-        testCompileOnly("org.jetbrains:annotations:26.1.0")
-        testAnnotationProcessor("org.jetbrains:annotations:26.1.0")
-    }
-
-    tasks.withType<Test> {
-        useJUnitPlatform()
-    }
-}

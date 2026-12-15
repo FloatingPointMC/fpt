@@ -1,0 +1,6 @@
+[versions]
+netty = "4.2.19.Final"
+
+[libraries]
+netty-handler = { module = "io.netty:netty-handler", version.ref = "netty" }
+netty-http = { module = "io.netty:netty-codec-http", version.ref = "netty" }

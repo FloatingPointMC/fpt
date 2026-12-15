@@ -1,43 +1,58 @@
 package io.github.floatingpointmc.fpt.server;
 
 import io.github.floatingpointmc.fpt.transport.Connection;
-import io.github.floatingpointmc.fpt.transport.EventGroup;
-import io.netty.channel.Channel;
+import io.github.floatingpointmc.fpt.transport.ServerTransport;
+import io.github.floatingpointmc.fpt.transport.ConnectionListener;
+import io.github.floatingpointmc.fpt.protocol.message.Message;
 import lombok.AccessLevel;
 import lombok.RequiredArgsConstructor;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Unmodifiable;
 
-import java.net.InetSocketAddress;
+import java.util.List;
 import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
-import java.util.logging.Logger;
 
 @RequiredArgsConstructor(access = AccessLevel.PACKAGE)
 public final class FPTServer {
-    private static final Logger LOGGER = Logger.getLogger(FPTServer.class.getName());
-    final @NotNull CopyOnWriteArraySet<Connection> connections = new CopyOnWriteArraySet<>();
-    @Unmodifiable
-    private final @NotNull Channel serverChannel;
-    private final @NotNull EventGroup eventGroup;
-    @Unmodifiable
-    private final boolean ownedEventGroup;
+    private final Set<Connection> connections = new CopyOnWriteArraySet<>();
+    private final ServerTransport transport;
+
+    void start(List<ServerHandler> handlers) {
+        transport.start(() -> new ConnectionListener() {
+            private Connection connection;
+
+            @Override
+            public void onActive(Connection peer) {
+                connection = new ClientConnection(peer);
+                connections.add(connection);
+                handlers.forEach(handler -> handler.onConnectionActive(FPTServer.this, connection));
+            }
+
+            @Override
+            public void onMessage(Message message) {
+                handlers.forEach(handler -> handler.onMessage(FPTServer.this, connection, message));
+            }
+
+            @Override
+            public void onInactive() {
+                connections.remove(connection);
+                handlers.forEach(handler -> handler.onConnectionInactive(FPTServer.this, connection));
+            }
+        });
+    }
 
     public void stop() {
-        serverChannel.close().awaitUninterruptibly();
-        if (ownedEventGroup) {
-            eventGroup.close();
-        }
-        LOGGER.info("FPT Server stopped");
+        transport.stop();
     }
 
     public boolean isRunning() {
-        return serverChannel.isActive();
+        return transport.isRunning();
     }
 
     public int getPort() {
-        return ((InetSocketAddress) serverChannel.localAddress()).getPort();
+        return transport.getPort();
     }
 
     @Unmodifiable

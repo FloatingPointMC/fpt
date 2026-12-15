@@ -8,7 +8,7 @@ import lombok.RequiredArgsConstructor;
 import org.jetbrains.annotations.NotNull;
 
 @RequiredArgsConstructor(access = AccessLevel.PRIVATE)
-public final class EventGroup implements AutoCloseable {
+public final class EventGroup implements AutoCloseable, TransportResources {
     private final @NotNull EventLoopGroup bossGroup;
     private final @NotNull EventLoopGroup workerGroup;
     private final boolean owned;
@@ -29,6 +29,14 @@ public final class EventGroup implements AutoCloseable {
 
     public @NotNull EventLoopGroup workerGroup() {
         return workerGroup;
+    }
+
+    @Override
+    public TransportProvider configure(TransportProvider provider) {
+        if (!(provider instanceof io.github.floatingpointmc.fpt.transport.netty.NettyProvider)) {
+            throw new IllegalArgumentException("EventGroup requires a Netty provider");
+        }
+        return ((io.github.floatingpointmc.fpt.transport.netty.NettyProvider) provider).eventGroup(this);
     }
 
     @Override

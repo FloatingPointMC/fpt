@@ -13,29 +13,18 @@ import org.jetbrains.annotations.NotNull;
 
 import java.nio.ByteBuffer;
 import java.util.List;
-import java.util.logging.Level;
-import java.util.logging.Logger;
 
 @RequiredArgsConstructor
 public final class NettyMessageDecoder extends MessageToMessageDecoder<ByteBuf> {
-    private static final Logger LOGGER = Logger.getLogger(NettyMessageDecoder.class.getName());
 
     private final @NotNull Protocol protocol;
     private final @NotNull MessageDirection direction;
 
     @Override
-    protected void decode(ChannelHandlerContext ctx, ByteBuf msg, List<Object> out) {
-        byte[] bytes = new byte[msg.readableBytes()];
-        msg.readBytes(bytes);
-
-        ByteBuffer buffer = ByteBuffer.wrap(bytes);
-
-        try {
-            Message message = MessageCoder.decode(protocol, direction, buffer);
-            out.add(message);
-        } catch (DecodeException e) {
-            LOGGER.log(Level.WARNING, "Failed to decode message from " + ctx.channel().remoteAddress(), e);
-            ctx.close();
-        }
+    protected void decode(ChannelHandlerContext ctx, ByteBuf msg, List<Object> out) throws DecodeException {
+        ByteBuffer buffer = msg.nioBuffer();
+        Message message = MessageCoder.decode(protocol, direction, buffer);
+        if (buffer.hasRemaining()) throw new DecodeException("Trailing message bytes");
+        out.add(message);
     }
 }
