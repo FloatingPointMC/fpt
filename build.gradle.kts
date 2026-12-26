@@ -1,5 +1,6 @@
 import java.net.HttpURLConnection
 import java.net.URI
+import java.net.URL
 import java.util.Base64
 
 import org.gradle.api.publish.PublishingExtension
@@ -7,7 +8,7 @@ import org.gradle.api.publish.maven.MavenPublication
 import org.gradle.plugins.signing.SigningExtension
 
 plugins {
-    id("java")
+    id("java-library")
 }
 
 java.toolchain.languageVersion.set(JavaLanguageVersion.of(8))
@@ -185,88 +186,63 @@ subprojects {
 }
 
 tasks.register("publishToCentralPortal") {
-        dependsOn(subprojects.map { it.tasks.named("publish") })
-        group = "publishing"
-        description =
-            "Transfers the OSSRH staging repository to the Central Publisher Portal."
+    group = "publishing"
+    description = "Publishes all modules to Maven Central Portal."
 
-        doLast {
-            val username = findProperty("ossrhUsername") as? String
-                ?: throw GradleException(
-                    "Missing ossrhUsername in gradle.properties"
-                )
+    dependsOn(subprojects.map { "${it.path}:publish" })
 
-            val password = findProperty("ossrhPassword") as? String
-                ?: throw GradleException(
-                    "Missing ossrhPassword in gradle.properties"
-                )
+    doLast {
+        val username = providers.gradleProperty("ossrhUsername").orNull
+            ?: throw GradleException("Missing ossrhUsername")
 
-            val namespace = "io.github.floatingpointmc"
+        val password = providers.gradleProperty("ossrhPassword").orNull
+            ?: throw GradleException("Missing ossrhPassword")
 
-            val token = Base64.getEncoder().encodeToString(
-                "$username:$password".toByteArray(Charsets.UTF_8)
+        val namespace = "io.github.floatingpointmc"
+
+        val credentials = Base64.getEncoder().encodeToString(
+            "$username:$password".toByteArray(Charsets.UTF_8)
+        )
+
+        val url = URL(
+            "https://ossrh-staging-api.central.sonatype.com" +
+                    "/manual/upload/defaultRepository/$namespace" +
+                    "?publishing_type=user_managed"
+        )
+
+        val connection = url.openConnection() as HttpURLConnection
+
+        try {
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 30_000
+            connection.readTimeout = 60_000
+            connection.doOutput = true
+
+            connection.setRequestProperty(
+                "Authorization",
+                "Bearer $credentials"
             )
+            connection.setRequestProperty("Accept", "*/*")
 
-            val url = URI(
-                "https://ossrh-staging-api.central.sonatype.com" +
-                        "/manual/upload/defaultRepository/" +
-                        "$namespace?publishing_type=automatic"
-            ).toURL()
+            val status = connection.responseCode
 
-            println()
-            println("Submitting deployment to Maven Central...")
-            println("Namespace: $namespace")
+            val response = (
+                    if (status in 200..299) connection.inputStream
+                    else connection.errorStream
+                    )?.bufferedReader(Charsets.UTF_8)?.use {
+                    it.readText()
+                } ?: ""
 
-            val connection = url.openConnection() as HttpURLConnection
-
-            try {
-                connection.requestMethod = "POST"
-
-                connection.setRequestProperty(
-                    "Authorization",
-                    "Bearer $token"
+            if (status !in 200..299) {
+                throw GradleException(
+                    "Central Portal upload failed: HTTP $status\n$response"
                 )
-
-                connection.setRequestProperty(
-                    "Accept",
-                    "application/json"
-                )
-
-                connection.doOutput = true
-
-                connection.outputStream.use { }
-
-                val responseCode = connection.responseCode
-
-                val response = try {
-                    connection.inputStream
-                        .bufferedReader()
-                        .use { it.readText() }
-                } catch (_: Exception) {
-                    connection.errorStream
-                        ?.bufferedReader()
-                        ?.use { it.readText() }
-                        ?: ""
-                }
-
-                if (responseCode !in 200..299) {
-                    throw GradleException(
-                        """
-                        Failed to submit deployment to Central.
-
-                        HTTP $responseCode
-                        $response
-                        """.trimIndent()
-                    )
-                }
-
-                println("Central deployment submitted successfully.")
-
-                if (response.isNotBlank()) {
-                    println(response)
-                }
-            } finally {
-                connection.disconnect()
             }
+
+            logger.lifecycle("Central Portal submission successful.")
+            logger.lifecycle(response)
+        } finally {
+            connection.disconnect()
         }
     }
+}
